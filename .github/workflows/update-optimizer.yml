@@ -1,0 +1,143 @@
+name: Update evcc Optimizer
+
+on:
+  schedule:
+    - cron: "15 4 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  update:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Check Docker Hub for newer evcc/optimizer build
+        id: check
+        shell: python3 {0}
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          import datetime
+          import json
+          import os
+          import pathlib
+          import re
+          import urllib.request
+
+          DOCKER_URL = "https://hub.docker.com/v2/repositories/evcc/optimizer/tags/?page_size=25"
+          req = urllib.request.Request(DOCKER_URL, headers={"User-Agent": "hassio-evcc-optimizer-updater"})
+          with urllib.request.urlopen(req, timeout=20) as resp:
+              tags = json.load(resp).get("results", [])
+
+          latest = next((t for t in tags if t.get("name") == "latest"), None)
+          if not latest or not latest.get("digest"):
+              raise RuntimeError("Could not find 'latest' tag with digest on Docker Hub")
+
+          latest_digest = latest["digest"]
+          sha_re = re.compile(r"^[0-9a-f]{40}$")
+          commit_tag = next(
+              (
+                  t for t in tags
+                  if sha_re.match(t.get("name", "")) and t.get("digest") == latest_digest
+              ),
+              None,
+          )
+          if not commit_tag:
+              raise RuntimeError(f"No 40-char commit tag matches latest digest {latest_digest}")
+
+          archs = {img.get("architecture") for img in commit_tag.get("images", [])}
+          if not {"amd64", "arm64"}.issubset(archs):
+              raise RuntimeError(f"Commit tag {commit_tag['name']} missing required architectures: {sorted(archs)}")
+
+          new_sha = commit_tag["name"]
+          short_sha = new_sha[:7]
+          build_path = pathlib.Path("evcc_optimizer/build.yaml")
+          config_path = pathlib.Path("evcc_optimizer/config.yaml")
+          changelog_path = pathlib.Path("evcc_optimizer/CHANGELOG.md")
+
+          build_text = build_path.read_text(encoding="utf-8")
+          m_old = re.search(r"evcc/optimizer:([0-9a-f]{40})", build_text)
+          old_sha = m_old.group(1) if m_old else ""
+
+          if old_sha == new_sha:
+              print(f"Already up to date at {new_sha}")
+              with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
+                  fh.write("updated=false\n")
+              raise SystemExit(0)
+
+          raw_ts = commit_tag.get("last_updated") or latest.get("last_updated")
+          dt = datetime.datetime.fromisoformat(raw_ts.replace("Z", "+00:00"))
+          new_version = dt.strftime("%Y.%m.%d.%H%M")
+
+          config_text = config_path.read_text(encoding="utf-8")
+          m_ver = re.search(r'^version:\s*"([^"]+)"', config_text, flags=re.MULTILINE)
+          old_version = m_ver.group(1) if m_ver else ""
+          if old_version and new_version <= old_version:
+              dt = dt + datetime.timedelta(minutes=1)
+              new_version = dt.strftime("%Y.%m.%d.%H%M")
+
+          commit_msg = "Upstream evcc/optimizer update"
+          try:
+              gh_headers = {
+                  "Accept": "application/vnd.github+json",
+                  "User-Agent": "hassio-evcc-optimizer-updater",
+              }
+              if os.environ.get("GITHUB_TOKEN"):
+                  gh_headers["Authorization"] = f"Bearer {os.environ['GITHUB_TOKEN']}"
+              gh_req = urllib.request.Request(
+                  f"https://api.github.com/repos/evcc-io/optimizer/commits/{new_sha}",
+                  headers=gh_headers,
+              )
+              with urllib.request.urlopen(gh_req, timeout=15) as r:
+                  cinfo = json.load(r)
+                  first_line = cinfo.get("commit", {}).get("message", "").splitlines()[0].strip()
+                  if first_line:
+                      commit_msg = first_line
+          except Exception as exc:
+              print(f"Warning: could not fetch commit message for {new_sha}: {exc}")
+
+          new_build = (
+              "build_from:\n"
+              f"  amd64: evcc/optimizer:{new_sha}\n"
+              f"  aarch64: evcc/optimizer:{new_sha}\n"
+          )
+          build_path.write_text(new_build, encoding="utf-8")
+
+          new_config = re.sub(
+              r'^version:\s*"[^"]+"',
+              f'version: "{new_version}"',
+              config_text,
+              count=1,
+              flags=re.MULTILINE,
+          )
+          config_path.write_text(new_config, encoding="utf-8")
+
+          changelog_text = changelog_path.read_text(encoding="utf-8")
+          entry = (
+              f"## {new_version}\n\n"
+              f"- Updated `evcc/optimizer` to [`{short_sha}`](https://github.com/evcc-io/optimizer/commit/{new_sha}): {commit_msg}\n\n"
+          )
+          if changelog_text.startswith("# Changelog\n\n"):
+              updated_changelog = "# Changelog\n\n" + entry + changelog_text[len("# Changelog\n\n"):]
+          else:
+              updated_changelog = "# Changelog\n\n" + entry + changelog_text
+          changelog_path.write_text(updated_changelog, encoding="utf-8")
+
+          print(f"Updated {old_sha or 'none'} -> {new_sha} (version {new_version})")
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
+              fh.write("updated=true\n")
+              fh.write(f"version={new_version}\n")
+              fh.write(f"short_sha={short_sha}\n")
+
+      - name: Commit and push update
+        if: steps.check.outputs.updated == 'true'
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add evcc_optimizer/build.yaml evcc_optimizer/config.yaml evcc_optimizer/CHANGELOG.md
+          git commit -m "chore: update evcc/optimizer to ${{ steps.check.outputs.version }} (${{ steps.check.outputs.short_sha }})"
+          git push
