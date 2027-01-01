@@ -1,0 +1,3 @@
+build_from:
+  amd64: evcc/optimizer:75ba928c3d139fd7948d7f0c84cfc48fd8cef0e6
+  aarch64: evcc/optimizer:75ba928c3d139fd7948d7f0c84cfc48fd8cef0e6
