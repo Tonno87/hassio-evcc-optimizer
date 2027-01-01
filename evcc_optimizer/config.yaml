@@ -1,0 +1,16 @@
+name: "evcc Optimizer"
+description: "Offizieller evcc Optimizer (evcc/optimizer) lokal als Home Assistant App"
+version: "2027.01.01.1250"
+slug: "evcc_optimizer"
+url: "https://github.com/evcc-io/optimizer"
+arch:
+  - amd64
+  - aarch64
+init: false
+startup: application
+boot: auto
+watchdog: "http://[HOST]:[PORT:7050]/optimize/health"
+ports:
+  7050/tcp: null
+ports_description:
+  7050/tcp: "evcc Optimizer HTTP API"
